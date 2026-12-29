@@ -27,7 +27,8 @@ import tempfile
 import time
 
 ARCHIVE_TOOL = "mcp__ccd_session_mgmt__archive_session"
-DEFAULTS = {"enabled": True, "yellow": 250_000, "red": 300_000, "repeat_step": 30_000,
+DEFAULTS = {"enabled": True, "add": 200_000, "cap": 360_000, "yellow_gap": 50_000,
+            "heavy_input": 250_000, "input_step": 15, "repeat_step": 30_000,
             "auto_start": False, "auto_archive": False}
 
 
@@ -71,7 +72,6 @@ def load_config():
                 cfg[key] = val
         elif isinstance(val, int) and not isinstance(val, bool) and val > 0:
             cfg[key] = val
-    cfg["yellow"] = min(cfg["yellow"], cfg["red"])
     return cfg
 
 
@@ -134,28 +134,79 @@ def session_tokens(path):
     return None
 
 
+def session_input(path, step):
+    """Вход: контекст на step-м ответе от начала или от последнего сжатия. None — рано судить."""
+    ids, found = set(), None
+    with open(path, "rb") as f:
+        for raw in f:
+            if b'"usage"' not in raw and b"compact_boundary" not in raw:
+                continue
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            if row.get("type") == "system" and row.get("subtype") == "compact_boundary":
+                ids, found = set(), None
+            elif found is None and row.get("type") == "assistant":
+                total = scan_tokens([raw])
+                if total:
+                    ids.add((row.get("message") or {}).get("id") or len(ids))
+                    if len(ids) >= step:
+                        found = total
+    return found
+
+
+def limits(start, cfg):
+    """(жёлтая, красная) этой сессии. Красной нет — передача не нужна или вход ещё не известен."""
+    if start is None:
+        return None, None
+    if start >= cfg["heavy_input"]:
+        return max(start, cfg["cap"] - 20_000), None
+    red = min(start + cfg["add"], cfg["cap"])
+    return max(start, red - cfg["yellow_gap"]), red
+
+
+def payback_steps(tokens, start):
+    """Через сколько шагов окупится передача. Счёт в чтениях из кэша: запись в кэш в 40 раз дороже
+    чтения, ≈37K новая сессия берёт из общего кэша, 12 шагов разгона, 6 шагов на саму передачу."""
+    ready = min(37_000, start)
+    price = (start - ready) * 40 + ready + 12 * (min(100_000, start) + start) / 2 + 6 * tokens + 600_000
+    return round(price / max(tokens - start, 1))
+
+
 def state_path(session_id):
     safe = re.sub(r"[^A-Za-z0-9_-]", "", session_id)[:64] or "unknown"
     return os.path.join(base_dir(), "state", safe + ".json")
 
 
-def tokens_text(tokens, cfg, zone, mid_turn):
-    if zone == "yellow":
+def tokens_text(tokens, cfg, start, mid_turn):
+    yellow, red = limits(start, cfg)
+    if red is None:
+        return ("[multisession] Контекст ≈ %s, вход этой сессии %s — тяжёлый: передача не окупится, работай здесь "
+                "дальше. Запиши в ~/.claude/handoffs просьбу пользователя дословно, решения и остаток: приложение "
+                "скоро сожмёт переписку, детали могут потеряться." % (k(tokens), k(start)))
+    if tokens < red:
         return ("[multisession] Контекст ≈ %s — жёлтая зона (%s–%s). Заканчивай текущую просьбу без лишних чтений "
-                "больших файлов. Если это ход пользователя, а дальше работа пойдёт без него, передай её в новую "
+                "больших файлов. Если это ход пользователя, а дальше много работы без него, передай её в новую "
                 "сессию сейчас (скилл multisession): позже приложение может не дать запуск."
-                % (k(tokens), k(cfg["yellow"]), k(cfg["red"])))
-    start = ("Пользователь разрешил запускать новую сессию без вопроса." if cfg["auto_start"] else
+                % (k(tokens), k(yellow), k(red)))
+    launch = ("Пользователь разрешил запускать новую сессию без вопроса." if cfg["auto_start"] else
              "Запускать новую сессию без вопроса пользователь не разрешал: предложи её карточкой, а если карточка "
              "уже висит, вторую не создавай.")
     arch = ("Архивировать переданную сессию без вопроса он разрешил." if cfg["auto_archive"] else
             "Архивировать переданную сессию без вопроса он не разрешал.")
-    step = ("Доведи текущий шаг до целого состояния, новых шагов здесь не начинай и передай оставшееся."
+    step = ("Передаёшь — сначала доведи текущий шаг до целого состояния."
             if mid_turn else
-            "Осталось несделанное или пришла новая работа — передай её. Короткий ответ без инструментов дай здесь. "
+            "Короткий ответ без инструментов дай здесь. "
             "Пользователь прямо сказал продолжать здесь — продолжай.")
-    return ("[multisession] Контекст ≈ %s — красная зона (порог %s): каждый шаг перечитывает его целиком. "
-            "Действуй по скиллу multisession. %s %s %s Приложение отказало в запуске — продолжай работу здесь." % (k(tokens), k(cfg["red"]), start, arch, step))
+    return ("[multisession] Контекст ≈ %s — красная зона (порог этой сессии %s: вход %s + %s, не выше %s). "
+            "Передача окупится, если осталось не меньше ≈%d шагов (шаг — один твой ответ с инструментами). Прикинь "
+            "остаток: меньше — доделай здесь, назови размер одной строкой и сохрани копию передачи на случай сжатия; "
+            "столько или больше — передай по скиллу multisession. %s %s %s Приложение отказало в запуске — "
+            "продолжай работу здесь." % (k(tokens), k(red), k(start), k(cfg["add"]), k(cfg["cap"]),
+                                         payback_steps(tokens, start), launch, arch, step))
 
 
 def hook_tokens(data):
@@ -172,20 +223,28 @@ def hook_tokens(data):
             state = json.load(f)
     except (OSError, ValueError):
         state = {}
+    seen = state.get("seen") or 0
+    if tokens == 0 or seen - tokens > 60_000:  # было сжатие: вход считается заново
+        state, seen = {}, 0
+    start = state.get("input")
+    if start is None and tokens:
+        start = session_input(data["transcript_path"], cfg["input_step"])
+    if start != state.get("input") or tokens - seen > 10_000 or not state:
+        state.update(input=start, seen=tokens)
+        write_json(path, state)
+    yellow, red = limits(start, cfg)
     text = ""
-    if tokens < cfg["yellow"]:
-        if state:
-            write_json(path, {})
+    if yellow is None or tokens < yellow:
         return ""
-    if tokens < cfg["red"]:
+    if red is None or tokens < red:
         if not state.get("yellow"):
-            text = tokens_text(tokens, cfg, "yellow", False)
+            text = tokens_text(tokens, cfg, start, False)
             state["yellow"] = True
     else:
         last = state.get("red") or 0
         mid = event == "PostToolUse"
         if not mid or not last or tokens - last >= cfg["repeat_step"]:
-            text = tokens_text(tokens, cfg, "red", mid)
+            text = tokens_text(tokens, cfg, start, mid)
             state["red"] = tokens
     if not text:
         return ""
@@ -458,7 +517,8 @@ def show_permissions():
     word = {True: "да", False: "нет"}
     print("Запускать новую сессию без вопроса: %s. Архивировать переданную без вопроса: %s."
           % (word[cfg["auto_start"]], word[cfg["auto_archive"]]))
-    print("Пороги: жёлтая зона %s, красная %s. Файл: %s" % (k(cfg["yellow"]), k(cfg["red"]), config_path()))
+    print("Порог передачи: вход сессии + %s, не выше %s; вход от %s — не передавать. Файл: %s"
+          % (k(cfg["add"]), k(cfg["cap"]), k(cfg["heavy_input"]), config_path()))
 
 
 def cmd_status():
@@ -466,6 +526,14 @@ def cmd_status():
     found = glob.glob(os.path.join(glob.escape(os.path.join(claude_dir(), "projects")), "*", sid + ".jsonl")) if sid else []
     tokens = session_tokens(found[0]) if found else None
     print("Размер сессии: %s" % (k(tokens) if tokens else "неизвестен (запусти из сессии Claude Code)"))
+    if tokens:
+        cfg = load_config()
+        start = session_input(found[0], cfg["input_step"])
+        red = limits(start, cfg)[1]
+        print("Вход: ещё не измерен, нужно %d шагов" % cfg["input_step"] if start is None else
+              "Вход: %s — тяжёлый, передача не нужна" % k(start) if red is None else
+              "Вход: %s, передавать от %s%s" % (k(start), k(red), "" if tokens - start < 20_000 else
+                                                ", сейчас окупится за ≈%d шагов" % payback_steps(tokens, start)))
     try:
         with open(os.path.join(claude_dir(), "settings.json"), encoding="utf-8") as f:
             groups = [g for gs in json.load(f).get("hooks", {}).values() for g in gs]
@@ -514,13 +582,28 @@ def selftest():
             check("берётся последний ответ, ветка помощника не в счёт", session_tokens(log(ans(5000), ans(90000), ans(400000, True))) == 90000)
             check("после сжатия — размер после сжатия", session_tokens(log(ans(360000), {
                 "type": "system", "subtype": "compact_boundary", "compactMetadata": {"postTokens": 45000}})) == 45000)
-            red = log(ans(310000))
+            def grown(start, now, n=15):
+                return log(*([ans(start)] * n + [ans(now)]))
+
+            base = dict(DEFAULTS)
+            check("порог = вход + 200K, не выше 360K",
+                  [limits(v * 1000, base)[1] for v in (120, 150, 200, 240)] == [320000, 350000, 360000, 360000])
+            check("окупаемость: вход 159K, сейчас 300K — 63 шага", payback_steps(300000, 159000) == 63)
+            check("меньше 15 шагов молчит", tok(grown(200000, 355000, 5), sid="n") == "")
+            check("300K при входе 150K — не красная", "красная" not in tok(grown(150000, 305000), sid="m"))
+            heavy = tok(grown(255000, 350000), sid="h")
+            check("тяжёлый вход: не передавать, записать", "не окупится" in heavy and "handoffs" in heavy)
+            check("после сжатия вход заново", session_input(log(*([ans(120000)] * 15 + [{
+                "type": "system", "subtype": "compact_boundary", "compactMetadata": {"postTokens": 130000}}]
+                + [ans(180000)] * 15)), 15) == 180000)
+            red = grown(100000, 310000)
+            check("красная называет вход и окупаемость", "вход 100K" in tok(red, sid="p") and "окупится" in tok(red, sid="p"))
             check("зелёная зона молчит", tok(log(ans(100000))) == "")
-            yellow = log(ans(260000))
+            yellow = grown(100000, 260000)
             check("жёлтая говорит один раз", "жёлтая" in tok(yellow, sid="y") and tok(yellow, sid="y") == "")
             check("красная без разрешения предлагает карточку", "не разрешал: предложи" in tok(red, sid="r"))
             check("посреди хода без роста молчит", tok(red, "PostToolUse", "r") == "")
-            check("посреди хода после роста говорит", "красная" in tok(log(ans(345000)), "PostToolUse", "r"))
+            check("посреди хода после роста говорит", "красная" in tok(grown(100000, 345000), "PostToolUse", "r"))
             check("внутри помощника молчит", tok(red, sid="a", agent_id="x") == "")
 
             set_permissions(["--auto-start", "on", "--auto-archive", "on"])
