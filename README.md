@@ -20,6 +20,9 @@ git clone https://github.com/shevchukstasa/multisession ~/.claude/skills/multise
 можно ли самому запускать новые сессии, можно ли самому архивировать переданные и подключать ли
 сторожей.
 
+**По вызову или всегда.** Сторожа и есть режим «всегда»: они сами следят за размером сессии. Без них
+скилл ждёт твоей просьбы.
+
 Без git: скачай архив, распакуй и положи папку `multisession` в `~/.claude/skills/`.
 
 ## Что нужно
@@ -65,7 +68,8 @@ python3 ~/.claude/skills/multisession/scripts/multisession.py uninstall
 
 После этого папку скилла можно удалить.
 
-Пара к нему — [сабля](https://github.com/shevchukstasa/sablya): короткий статус сессии с кнопкой архива.
+Рядом: [сабля](https://github.com/shevchukstasa/sablya) — короткий статус сессии с кнопкой архива,
+[выбор модели](https://github.com/shevchukstasa/vybor-modeli) — подбирает модель помощникам.
 
 ## Автор и условия
 
